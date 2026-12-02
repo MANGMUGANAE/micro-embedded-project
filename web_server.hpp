@@ -15,13 +15,13 @@ const char* const kResponse =
     "Connection: close\r\n\r\n"
     
     "<!doctype html><meta charset=utf-8>"
-    "<h1>Hello from the Pi</h1>";
+    "<h1>안녕하세요?</h1>";
 
 // One connection, start to finish. Browsers open sockets and then sit on them
 // without sending anything, so this must not run on the accept loop's thread.
 inline void Serve(int client) {
   char request[512];
-  ::read(client, request, sizeof(request));  // drain; the answer never changes
+  ::read(client, request, sizeof(request));  // drain; the answer never changesㄴ
   ::write(client, kResponse, std::strlen(kResponse));
   ::close(client);
 }
