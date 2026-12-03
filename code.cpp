@@ -9,9 +9,11 @@
 //   Left x,y,z x,y,z ... (21개)  <- 손 하나당 한 줄, MediaPipe 랜드마크 순서
 // x, y는 화면 비율(0~1)이고 y는 아래로 갈수록 커진다.
 
+#include <gpiod.h>
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,11 +23,32 @@
 /* ===================== 설정 ===================== */
 
 #define HAND_PATH "/home/ubuntu/model/run/hand.txt"
+#define GPIO_CHIP "/dev/gpiochip0"
 
 enum { LEFT = 0, RIGHT = 1, SIDES = 2 };
 enum { FINGERS = 5, POINTS = 21 };
 
 static const char* const kSideName[SIDES] = {"Left", "Right"};
+
+/* 핀 번호 (BCM) */
+static const unsigned kTrigPin[SIDES] = {5, 16};
+static const unsigned kEchoPin[SIDES] = {6, 20};
+static const unsigned kLedPin[SIDES] = {13, 21};
+static const unsigned kBuzzerPin[SIDES] = {17, 18};
+static const unsigned kButtonPin = 23;
+
+/* 거리 단계 (cm, 임시값). 가까울수록 단계가 높고 옥타브가 올라간다.
+ *   30cm 이상 -> 0단계, 20~30 -> 1, 10~20 -> 2, 10cm 미만 -> 3 */
+enum { LEVELS = 4 };
+static const float kLevelEdge[LEVELS - 1] = {30.0f, 20.0f, 10.0f};
+static const float kLevelHysteresis = 1.5f;  /* 경계에서 단계가 떨리지 않게 */
+static const float kMaxDistance = 60.0f;     /* 이보다 멀면 손이 없는 것 */
+
+/* LED 밝기: kLedNear 이내면 최대, kLedFar 이상이면 꺼짐 */
+static const float kLedNear = 5.0f;
+static const float kLedFar = 50.0f;
+
+static const int kStartPower = 0;  /* 처음에는 꺼진 상태, 버튼으로 켠다 */
 
 /* 손가락 순서: 0 엄지, 1 검지, 2 중지, 3 약지, 4 소지 */
 static const int kTip[FINGERS] = {4, 8, 12, 16, 20};  /* 손끝 */
@@ -69,14 +92,19 @@ typedef struct {
 } Hand;
 
 typedef struct {
+  int power;          /* 버튼으로 켜고 끈다 */
   long seq;
   Hand hand[SIDES];
+  float distance[SIDES];  /* cm, 측정 실패나 범위 밖이면 -1 */
   int level[SIDES];   /* 거리 단계, 가까울수록 큼 */
   int key[SIDES];     /* 지금 울리는 건반 0~4, 없으면 -1 */
   int octave[SIDES];
   int freq[SIDES];    /* Hz, 0이면 무음 */
+  int led[SIDES];     /* 밝기 0~100 */
 } PianoData;
 
+/* 메인 루프, 초음파 스레드, 웹 스레드가 같이 쓰므로 g_lock으로 보호한다.
+ * 부저와 LED 스레드는 freq/led만 __atomic으로 읽는다. */
 static PianoData g_data;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile sig_atomic_t g_stop = 0;
@@ -95,6 +123,88 @@ static void sleep_ns(long long ns) {
   ts.tv_nsec = ns % 1000000000LL;
   nanosleep(&ts, NULL);
 }
+
+/* 절대 시각까지 잔다. 주기적으로 핀을 토글할 때 오차가 쌓이지 않는다. */
+static void sleep_until(long long t) {
+  struct timespec ts;
+  ts.tv_sec = t / 1000000000LL;
+  ts.tv_nsec = t % 1000000000LL;
+  clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+}
+
+/* ===================== GPIO (libgpiod v2) ===================== */
+
+typedef struct {
+  struct gpiod_line_request* req;  /* NULL이면 사용할 수 없는 핀 */
+  unsigned offset;
+} Pin;
+
+enum PinMode { PIN_OUTPUT, PIN_INPUT_PULL_UP, PIN_INPUT_EDGES };
+
+static struct gpiod_chip* g_chip;
+
+/* 핀 하나를 요청한다. 스레드마다 자기 핀만 만지도록 핀마다 따로 요청한다. */
+static Pin pin_open(unsigned offset, enum PinMode mode) {
+  Pin pin = {NULL, offset};
+  if (g_chip == NULL) return pin;
+
+  struct gpiod_line_settings* settings = gpiod_line_settings_new();
+  struct gpiod_line_config* config = gpiod_line_config_new();
+  struct gpiod_request_config* request = gpiod_request_config_new();
+
+  if (settings != NULL && config != NULL && request != NULL) {
+    int ok;
+    if (mode == PIN_OUTPUT) {
+      ok = gpiod_line_settings_set_direction(
+               settings, GPIOD_LINE_DIRECTION_OUTPUT) == 0 &&
+           gpiod_line_settings_set_output_value(
+               settings, GPIOD_LINE_VALUE_INACTIVE) == 0;
+    } else {
+      ok = gpiod_line_settings_set_direction(
+               settings, GPIOD_LINE_DIRECTION_INPUT) == 0;
+      if (ok && mode == PIN_INPUT_PULL_UP)
+        ok = gpiod_line_settings_set_bias(settings,
+                                          GPIOD_LINE_BIAS_PULL_UP) == 0;
+      if (ok && mode == PIN_INPUT_EDGES)
+        ok = gpiod_line_settings_set_edge_detection(
+                 settings, GPIOD_LINE_EDGE_BOTH) == 0;
+    }
+    if (ok && gpiod_line_config_add_line_settings(config, &offset, 1,
+                                                   settings) == 0) {
+      gpiod_request_config_set_consumer(request, "piano");
+      pin.req = gpiod_chip_request_lines(g_chip, request, config);
+    }
+  }
+
+  if (request != NULL) gpiod_request_config_free(request);
+  if (config != NULL) gpiod_line_config_free(config);
+  if (settings != NULL) gpiod_line_settings_free(settings);
+
+  if (pin.req == NULL) fprintf(stderr, "GPIO %u 요청 실패\n", offset);
+  return pin;
+}
+
+static void pin_close(Pin* pin) {
+  if (pin->req != NULL) gpiod_line_request_release(pin->req);
+  pin->req = NULL;
+}
+
+static void pin_write(const Pin* pin, int value) {
+  if (pin->req == NULL) return;
+  gpiod_line_request_set_value(
+      pin->req, pin->offset,
+      value ? GPIOD_LINE_VALUE_ACTIVE : GPIOD_LINE_VALUE_INACTIVE);
+}
+
+/* 0, 1, 실패하면 -1 */
+static int pin_read(const Pin* pin) {
+  if (pin->req == NULL) return -1;
+  enum gpiod_line_value v = gpiod_line_request_get_value(pin->req, pin->offset);
+  return v == GPIOD_LINE_VALUE_ERROR ? -1 : (int)v;
+}
+
+static Pin g_trig[SIDES], g_echo[SIDES], g_led[SIDES], g_buzzer[SIDES];
+static Pin g_button;
 
 /* ===================== hand.txt 읽기 ===================== */
 
@@ -236,19 +346,223 @@ static int sounding_key(int side) {
   return best < 0 ? -1 : kFingerKey[side][best];
 }
 
-/* 손 상태와 거리 단계로 출력할 음을 다시 계산한다. g_lock을 잡고 부른다. */
+/* 거리로 LED 밝기(0~100)를 정한다. 가까울수록 밝다. */
+static int led_brightness(float distance) {
+  if (distance < 0) return 0;
+  float t = (kLedFar - distance) / (kLedFar - kLedNear);
+  if (t < 0) t = 0;
+  if (t > 1) t = 1;
+  return (int)lroundf(t * 100.0f);
+}
+
+/* 손 상태, 거리, 전원으로 부저 음과 LED 밝기를 다시 계산한다.
+ * g_lock을 잡은 채로 부른다. */
 static void update_outputs_locked(void) {
   for (int side = 0; side < SIDES; ++side) {
     int key = sounding_key(side);
     int octave = kBaseOctave[side] + g_data.level[side];
-    int freq = key >= 0 ? note_freq(octave, key) : 0;
-    g_data.key[side] = key;
-    g_data.octave[side] = octave;
-    if (freq != g_data.freq[side] && key >= 0)
+    int freq = 0;
+    if (g_data.power && key >= 0) freq = note_freq(octave, key);
+    int led = g_data.power ? led_brightness(g_data.distance[side]) : 0;
+
+    if (freq != g_data.freq[side] && freq > 0)
       printf("[%s] %s%d (%d Hz)\n", kSideName[side], kKeyName[key], octave,
              freq);
-    g_data.freq[side] = freq;
+    g_data.key[side] = key;
+    g_data.octave[side] = octave;
+    __atomic_store_n(&g_data.freq[side], freq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_data.led[side], led, __ATOMIC_RELAXED);
   }
+}
+
+/* ===================== 초음파 거리센서 ===================== */
+
+static struct gpiod_edge_event_buffer* g_echo_events[SIDES];
+
+/* 한 번 측정해서 cm를 돌려준다. 실패하면 -1.
+ * ECHO의 올라감/내려감 시각을 커널이 찍어준 타임스탬프로 재기 때문에
+ * 바쁜 대기 없이도 정확하다. */
+static float sonar_measure(int side) {
+  const Pin* trig = &g_trig[side];
+  const Pin* echo = &g_echo[side];
+  struct gpiod_edge_event_buffer* events = g_echo_events[side];
+  if (trig->req == NULL || echo->req == NULL || events == NULL) return -1;
+
+  /* 지난 측정에서 남은 이벤트를 비운다 */
+  while (gpiod_line_request_wait_edge_events(echo->req, 0) > 0)
+    gpiod_line_request_read_edge_events(echo->req, events, 16);
+
+  pin_write(trig, 1);
+  sleep_ns(10000);  /* 10us 이상 */
+  pin_write(trig, 0);
+
+  const long long deadline = now_ns() + 30000000LL;  /* 30ms = 약 5m */
+  uint64_t rise = 0;
+  while (1) {
+    long long left = deadline - now_ns();
+    if (left <= 0) return -1;
+    if (gpiod_line_request_wait_edge_events(echo->req, left) <= 0) return -1;
+    int n = gpiod_line_request_read_edge_events(echo->req, events, 16);
+    if (n < 0) return -1;
+    for (int i = 0; i < n; ++i) {
+      struct gpiod_edge_event* ev = gpiod_edge_event_buffer_get_event(events, i);
+      uint64_t ts = gpiod_edge_event_get_timestamp_ns(ev);
+      if (gpiod_edge_event_get_event_type(ev) == GPIOD_EDGE_EVENT_RISING_EDGE) {
+        rise = ts;
+      } else if (rise != 0) {
+        /* 소리가 1cm를 왕복하는 데 약 58.3us */
+        return (float)((ts - rise) / 1000.0 / 58.3);
+      }
+    }
+  }
+}
+
+static float median3(float a, float b, float c) {
+  if (a > b) { float t = a; a = b; b = t; }
+  if (b > c) { float t = b; b = c; c = t; }
+  if (a > b) { float t = a; a = b; b = t; }
+  return b;
+}
+
+static int raw_level(float d) {
+  int level = 0;
+  for (int i = 0; i < LEVELS - 1; ++i)
+    if (d < kLevelEdge[i]) level = i + 1;
+  return level;
+}
+
+/* 경계 근처에서 단계가 왔다 갔다 하지 않도록, 경계를 kLevelHysteresis만큼
+ * 넘어갔을 때만 단계를 바꾼다. */
+static int distance_level(float d, int prev) {
+  if (d < 0) return 0;
+  int level = raw_level(d);
+  if (level > prev && raw_level(d + kLevelHysteresis) <= prev) return prev;
+  if (level < prev && raw_level(d - kLevelHysteresis) >= prev) return prev;
+  return level;
+}
+
+/* 좌우 센서를 번갈아 측정한다. 동시에 쏘면 서로의 반사파를 받는다. */
+static void* sonar_thread(void* arg) {
+  (void)arg;
+  float history[SIDES][3];
+  for (int s = 0; s < SIDES; ++s)
+    for (int i = 0; i < 3; ++i) history[s][i] = -1;
+  int slot = 0;
+
+  while (!g_stop) {
+    for (int side = 0; side < SIDES && !g_stop; ++side) {
+      float d = sonar_measure(side);
+      /* 실패는 아주 먼 값으로 두고 최근 3번의 중간값을 쓴다 */
+      history[side][slot] = (d < 2.0f || d > kMaxDistance) ? 1000.0f : d;
+      float m = median3(history[side][0], history[side][1], history[side][2]);
+      if (m > kMaxDistance) m = -1;
+
+      pthread_mutex_lock(&g_lock);
+      int level = distance_level(m, g_data.level[side]);
+      if (level != g_data.level[side])
+        printf("[%s] 거리 %.1fcm -> %d단계\n", kSideName[side], m, level);
+      g_data.distance[side] = m;
+      g_data.level[side] = level;
+      update_outputs_locked();
+      pthread_mutex_unlock(&g_lock);
+
+      sleep_ns(30000000LL);  /* 잔향이 사라질 때까지 30ms */
+    }
+    slot = (slot + 1) % 3;
+  }
+  return NULL;
+}
+
+/* ===================== LED (소프트웨어 PWM) ===================== */
+
+/* 200Hz로 두 LED를 같이 켜고, 밝기만큼 지난 뒤 끈다. */
+static void* led_thread(void* arg) {
+  (void)arg;
+  const long long period = 5000000LL;  /* 5ms */
+  long long start = now_ns();
+
+  while (!g_stop) {
+    long long on_ns[SIDES];
+    for (int side = 0; side < SIDES; ++side) {
+      int pct = __atomic_load_n(&g_data.led[side], __ATOMIC_RELAXED);
+      /* 눈은 밝기를 선형으로 느끼지 않아서 제곱으로 보정 */
+      on_ns[side] = period * pct * pct / 10000;
+      pin_write(&g_led[side], on_ns[side] > 0);
+    }
+
+    int first = on_ns[LEFT] <= on_ns[RIGHT] ? LEFT : RIGHT;
+    int order[SIDES] = {first, 1 - first};
+    for (int i = 0; i < SIDES; ++i) {
+      int side = order[i];
+      if (on_ns[side] > 0 && on_ns[side] < period) {
+        sleep_until(start + on_ns[side]);
+        pin_write(&g_led[side], 0);
+      }
+    }
+
+    start += period;
+    if (now_ns() > start + period) start = now_ns();  /* 밀렸으면 다시 맞춤 */
+    sleep_until(start);
+  }
+
+  for (int side = 0; side < SIDES; ++side) pin_write(&g_led[side], 0);
+  return NULL;
+}
+
+/* ===================== 부저 (사각파) ===================== */
+
+/* 패시브 부저에 원하는 주파수의 사각파를 직접 만들어 보낸다.
+ * 좌우 부저가 각자 스레드 하나씩 쓴다. */
+static void* buzzer_thread(void* arg) {
+  const int side = (int)(intptr_t)arg;
+  const Pin* pin = &g_buzzer[side];
+  int level = 0;
+  long long next = now_ns();
+
+  while (!g_stop) {
+    int freq = __atomic_load_n(&g_data.freq[side], __ATOMIC_RELAXED);
+    if (freq <= 0) {
+      if (level) pin_write(pin, 0);
+      level = 0;
+      sleep_ns(2000000LL);
+      next = now_ns();
+      continue;
+    }
+
+    long long half = 500000000LL / freq;
+    level = !level;
+    pin_write(pin, level);
+    next += half;
+    long long now = now_ns();
+    if (now > next + 4 * half) next = now;  /* 많이 밀렸으면 다시 맞춤 */
+    sleep_until(next);
+  }
+
+  pin_write(pin, 0);
+  return NULL;
+}
+
+/* ===================== 버튼 ===================== */
+
+/* 버튼이 새로 눌린 순간에만 1. 내부 풀업이라 누르면 0이 읽힌다.
+ * 30ms 동안 값이 그대로일 때만 인정해서 접점 떨림을 거른다. */
+static int button_pressed(void) {
+  static int stable = 1, last = 1;
+  static long long changed_at = 0;
+  int raw = pin_read(&g_button);
+  if (raw < 0) return 0;
+
+  long long now = now_ns();
+  if (raw != last) {
+    last = raw;
+    changed_at = now;
+    return 0;
+  }
+  if (raw != stable && now - changed_at > 30000000LL) {
+    stable = raw;
+    return stable == 0;
+  }
+  return 0;
 }
 
 /* ===================== 메인 ===================== */
@@ -264,6 +578,28 @@ int main(void) {
   signal(SIGHUP, handle_stop);
   setvbuf(stdout, NULL, _IOLBF, 0);  /* log.txt에 줄 단위로 바로 남게 */
 
+  /* GPIO를 못 열어도 웹 화면은 볼 수 있게 계속 실행한다 */
+  g_chip = gpiod_chip_open(GPIO_CHIP);
+  if (g_chip == NULL) fprintf(stderr, "%s 열기 실패, 하드웨어 없이 실행\n", GPIO_CHIP);
+  for (int side = 0; side < SIDES; ++side) {
+    g_trig[side] = pin_open(kTrigPin[side], PIN_OUTPUT);
+    g_echo[side] = pin_open(kEchoPin[side], PIN_INPUT_EDGES);
+    g_led[side] = pin_open(kLedPin[side], PIN_OUTPUT);
+    g_buzzer[side] = pin_open(kBuzzerPin[side], PIN_OUTPUT);
+    g_echo_events[side] = gpiod_edge_event_buffer_new(16);
+    g_data.distance[side] = -1;
+    g_data.key[side] = -1;
+  }
+  g_button = pin_open(kButtonPin, PIN_INPUT_PULL_UP);
+  g_data.power = kStartPower;
+  printf("손가락 피아노 시작 (전원 %s)\n", g_data.power ? "켜짐" : "꺼짐");
+
+  pthread_t sonar, led, buzzer[SIDES];
+  pthread_create(&sonar, NULL, sonar_thread, NULL);
+  pthread_create(&led, NULL, led_thread, NULL);
+  for (int side = 0; side < SIDES; ++side)
+    pthread_create(&buzzer[side], NULL, buzzer_thread, (void*)(intptr_t)side);
+
   long last_seq = -1;
   long long last_new = now_ns();
   unsigned long order = 0;
@@ -272,6 +608,14 @@ int main(void) {
     HandSample sample[SIDES];
     long seq = 0;
     long long now = now_ns();
+
+    if (button_pressed()) {
+      pthread_mutex_lock(&g_lock);
+      g_data.power = !g_data.power;
+      printf("전원 %s\n", g_data.power ? "켜짐" : "꺼짐");
+      update_outputs_locked();
+      pthread_mutex_unlock(&g_lock);
+    }
 
     if (read_hand_file(&seq, sample) && seq != last_seq) {
       last_seq = seq;
@@ -295,5 +639,21 @@ int main(void) {
 
     sleep_ns(5000000LL);  /* 5ms */
   }
+
+  /* 종료: 스레드가 핀을 끄고 나오면 핀을 반납한다 */
+  printf("종료\n");
+  pthread_join(sonar, NULL);
+  pthread_join(led, NULL);
+  for (int side = 0; side < SIDES; ++side) pthread_join(buzzer[side], NULL);
+  for (int side = 0; side < SIDES; ++side) {
+    pin_close(&g_trig[side]);
+    pin_close(&g_echo[side]);
+    pin_close(&g_led[side]);
+    pin_close(&g_buzzer[side]);
+    if (g_echo_events[side] != NULL)
+      gpiod_edge_event_buffer_free(g_echo_events[side]);
+  }
+  pin_close(&g_button);
+  if (g_chip != NULL) gpiod_chip_close(g_chip);
   return 0;
 }
