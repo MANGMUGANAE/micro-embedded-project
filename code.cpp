@@ -58,10 +58,24 @@ static const int kStartPower = 0;  /* 처음에는 꺼진 상태, 버튼으로 �
 static const int kTip[FINGERS] = {4, 8, 12, 16, 20};  /* 손끝 */
 static const int kBase[FINGERS] = {2, 5, 9, 13, 17};  /* 손가락 뿌리 관절 */
 
-/* 손끝이 평소 위치(기준)보다 손 크기 대비 이만큼 내려가면 눌림, 이만큼
- * 돌아오면 뗌. 두 값을 다르게 둬서 경계에서 소리가 떨리지 않게 한다. */
-static const float kPressDrop[FINGERS] = {0.18f, 0.25f, 0.25f, 0.25f, 0.22f};
-static const float kReleaseDrop[FINGERS] = {0.10f, 0.15f, 0.15f, 0.15f, 0.13f};
+/* 눌림 판정. 아래 조건을 모두 만족해야 눌린 것으로 본다.
+ *  1) 내려간 양: 손끝이 평소 위치(기준)보다 손 크기 대비 kPressDrop 이상
+ *  2) 상대값: 내려간 양이 나머지 네 손가락의 중간값보다 kPressRelative 이상
+ *     더 큼. 손 전체가 기울거나 옆 손가락이 딸려 내려간 경우를 거른다.
+ *  3) 그 프레임에서 상대값이 가장 큰 손가락 하나만 새로 눌릴 수 있음
+ *  4) 위 조건이 kPressFrames 프레임 연속으로 유지됨
+ * 뗌은 내려간 양이 kReleaseDrop 아래로 돌아오거나 상대값이
+ * kReleaseRelative 아래로 줄어들 때. 눌림과 뗌 기준을 다르게 둬서
+ * 경계에서 소리가 떨리지 않게 한다. */
+static const float kPressDrop[FINGERS] = {0.30f, 0.40f, 0.40f, 0.40f, 0.35f};
+static const float kReleaseDrop[FINGERS] = {0.15f, 0.20f, 0.20f, 0.20f, 0.18f};
+static const float kPressRelative = 0.25f;
+static const float kReleaseRelative = 0.10f;
+static const int kPressFrames = 2;
+
+/* 손이 화면에 들어온 직후에는 자세를 잡는 중이므로 이 시간 동안은
+ * 눌림을 판정하지 않고 기준만 현재 자세로 맞춘다. */
+static const long long kSettleNs = 600000000LL;  /* 0.6초 */
 
 /* 손가락이 안 눌린 동안 기준을 현재 자세 쪽으로 따라가게 하는 비율 */
 static const float kBaselineFollowUp = 0.20f;    /* 더 펴졌을 때 */
@@ -92,7 +106,9 @@ typedef struct {
   float ext[FINGERS];                  /* 손가락이 펴진 정도 (손 크기 대비) */
   float baseline[FINGERS];             /* 평소 펴진 정도 */
   int pressed[FINGERS];
+  int candidate[FINGERS];              /* 눌림 조건이 연속으로 맞은 프레임 수 */
   unsigned long press_order[FINGERS];  /* 나중에 누른 손가락일수록 큼 */
+  long long appeared_at;               /* 손이 화면에 들어온 시각 */
 } Hand;
 
 typedef struct {
@@ -288,8 +304,27 @@ static void finger_extension(const Point* pt, float ext[FINGERS]) {
   }
 }
 
+/* f번을 뺀 나머지 네 값의 중간값 */
+static float median_of_others(const float v[FINGERS], int skip) {
+  float a[FINGERS - 1];
+  int n = 0;
+  for (int f = 0; f < FINGERS; ++f)
+    if (f != skip) a[n++] = v[f];
+  for (int i = 1; i < n; ++i)
+    for (int j = i; j > 0 && a[j - 1] > a[j]; --j) {
+      float t = a[j];
+      a[j] = a[j - 1];
+      a[j - 1] = t;
+    }
+  return (a[1] + a[2]) * 0.5f;
+}
+
+static const char* const kFingerName[FINGERS] = {"엄지", "검지", "중지", "약지",
+                                                 "소지"};
+
 /* 새 프레임 하나로 손 상태를 갱신한다. 눌림/뗌이 바뀌면 로그를 남긴다. */
-static void update_hand(int side, const HandSample* s, unsigned long* order) {
+static void update_hand(int side, const HandSample* s, unsigned long* order,
+                        long long now) {
   Hand* h = &g_data.hand[side];
   if (!s->found) {
     if (h->present) printf("[%s] 손 사라짐\n", kSideName[side]);
@@ -301,28 +336,55 @@ static void update_hand(int side, const HandSample* s, unsigned long* order) {
   finger_extension(s->pt, ext);
 
   if (!h->present) {
-    /* 손이 새로 들어오면 지금 자세를 평소 자세로 삼는다 */
     printf("[%s] 손 감지\n", kSideName[side]);
     memset(h, 0, sizeof(*h));
     for (int f = 0; f < FINGERS; ++f) h->baseline[f] = ext[f];
     h->present = 1;
+    h->appeared_at = now;
   }
   memcpy(h->pt, s->pt, sizeof(h->pt));
 
+  /* 들어온 직후에는 기준을 지금 자세에 그대로 맞추기만 한다 */
+  if (now - h->appeared_at < kSettleNs) {
+    for (int f = 0; f < FINGERS; ++f) {
+      h->baseline[f] = ext[f];
+      h->ext[f] = ext[f];
+    }
+    return;
+  }
+
+  float drop[FINGERS], rel[FINGERS];
+  for (int f = 0; f < FINGERS; ++f) drop[f] = h->baseline[f] - ext[f];
+  for (int f = 0; f < FINGERS; ++f) rel[f] = drop[f] - median_of_others(drop, f);
+
+  /* 새로 눌릴 후보: 조건을 넘은 손가락 중 상대값이 가장 큰 하나 */
+  int best = -1;
   for (int f = 0; f < FINGERS; ++f) {
-    float drop = h->baseline[f] - ext[f];
-    if (!h->pressed[f]) {
-      if (drop > kPressDrop[f]) {
-        h->pressed[f] = 1;
-        h->press_order[f] = ++*order;
-        printf("[%s] 손가락 %d 눌림 (%.2f)\n", kSideName[side], f, drop);
-      } else {
-        float k = ext[f] > h->baseline[f] ? kBaselineFollowUp
-                                          : kBaselineFollowDown;
-        h->baseline[f] += (ext[f] - h->baseline[f]) * k;
+    if (h->pressed[f] || drop[f] < kPressDrop[f] || rel[f] < kPressRelative)
+      continue;
+    if (best < 0 || rel[f] > rel[best]) best = f;
+  }
+
+  for (int f = 0; f < FINGERS; ++f) {
+    if (h->pressed[f]) {
+      if (drop[f] < kReleaseDrop[f] || rel[f] < kReleaseRelative) {
+        h->pressed[f] = 0;
+        printf("[%s] %s 뗌\n", kSideName[side], kFingerName[f]);
       }
-    } else if (drop < kReleaseDrop[f]) {
-      h->pressed[f] = 0;
+    } else if (f == best) {
+      /* 후보인 동안은 기준을 움직이지 않는다 */
+      if (++h->candidate[f] >= kPressFrames) {
+        h->pressed[f] = 1;
+        h->candidate[f] = 0;
+        h->press_order[f] = ++*order;
+        printf("[%s] %s 눌림 (내려감 %.2f, 상대 %.2f)\n", kSideName[side],
+               kFingerName[f], drop[f], rel[f]);
+      }
+    } else {
+      h->candidate[f] = 0;
+      float k = ext[f] > h->baseline[f] ? kBaselineFollowUp
+                                        : kBaselineFollowDown;
+      h->baseline[f] += (ext[f] - h->baseline[f]) * k;
     }
     h->ext[f] = ext[f];
   }
@@ -688,7 +750,7 @@ int main(void) {
       pthread_mutex_lock(&g_lock);
       g_data.seq = seq;
       for (int side = 0; side < SIDES; ++side)
-        update_hand(side, &sample[side], &order);
+        update_hand(side, &sample[side], &order, now);
       update_outputs_locked();
       pthread_mutex_unlock(&g_lock);
     } else if (now - last_new > kHandStaleNs) {
@@ -697,7 +759,7 @@ int main(void) {
       memset(none, 0, sizeof(none));
       pthread_mutex_lock(&g_lock);
       for (int side = 0; side < SIDES; ++side)
-        update_hand(side, &none[side], &order);
+        update_hand(side, &none[side], &order, now);
       update_outputs_locked();
       pthread_mutex_unlock(&g_lock);
     }
