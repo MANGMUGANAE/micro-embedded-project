@@ -58,28 +58,37 @@ static const int kStartPower = 0;  /* 처음에는 꺼진 상태, 버튼으로 �
 static const int kTip[FINGERS] = {4, 8, 12, 16, 20};  /* 손끝 */
 static const int kBase[FINGERS] = {2, 5, 9, 13, 17};  /* 손가락 뿌리 관절 */
 
-/* 눌림 판정. 아래 조건을 모두 만족해야 눌린 것으로 본다.
- *  1) 내려간 양: 손끝이 평소 위치(기준)보다 손 크기 대비 kPressDrop 이상
- *  2) 상대값: 내려간 양이 나머지 네 손가락의 중간값보다 kPressRelative 이상
- *     더 큼. 손 전체가 기울거나 옆 손가락이 딸려 내려간 경우를 거른다.
- *  3) 그 프레임에서 상대값이 가장 큰 손가락 하나만 새로 눌릴 수 있음
- *  4) 위 조건이 kPressFrames 프레임 연속으로 유지됨
- * 뗌은 내려간 양이 kReleaseDrop 아래로 돌아오거나 상대값이
- * kReleaseRelative 아래로 줄어들 때. 눌림과 뗌 기준을 다르게 둬서
- * 경계에서 소리가 떨리지 않게 한다. */
-static const float kPressDrop[FINGERS] = {0.30f, 0.40f, 0.40f, 0.40f, 0.35f};
-static const float kReleaseDrop[FINGERS] = {0.15f, 0.20f, 0.20f, 0.20f, 0.18f};
-static const float kPressRelative = 0.25f;
-static const float kReleaseRelative = 0.10f;
-static const int kPressFrames = 2;
+/* 눌림 판정
+ *
+ * 높이: 손끝이 자기 뿌리 관절보다 화면에서 얼마나 아래에 있는지를
+ *       손가락 뿌리 폭(검지~소지 관절 거리)으로 나눈 값. 뿌리 폭은
+ *       카메라가 정면에 있어도 짧아지지 않아서 값이 튀지 않는다.
+ * 상대 높이: 내 높이 - 나머지 네 손가락 높이의 중간값.
+ *       손 전체가 움직이면 다 같이 바뀌므로 0에 가깝게 남는다.
+ * 점수: 상대 높이가 평소(기준)보다 얼마나 커졌는지.
+ *
+ * 한 손에는 한 손가락만 눌린다. 점수가 가장 큰 손가락이 kPressScore를
+ * 넘으면 눌림, kReleaseScore 아래로 내려오면 뗌. 다른 손가락 점수가
+ * 지금 손가락보다 kSwitchMargin 이상 크면 그 손가락으로 바뀐다. */
+static const float kPressScore = 0.35f;
+static const float kReleaseScore = 0.15f;
+static const float kSwitchMargin = 0.20f;
 
-/* 손이 화면에 들어온 직후에는 자세를 잡는 중이므로 이 시간 동안은
- * 눌림을 판정하지 않고 기준만 현재 자세로 맞춘다. */
-static const long long kSettleNs = 600000000LL;  /* 0.6초 */
+/* 안 눌린 손가락의 기준을 현재 자세 쪽으로 따라가게 하는 비율 */
+static const float kBaselineFollow = 0.10f;
 
-/* 손가락이 안 눌린 동안 기준을 현재 자세 쪽으로 따라가게 하는 비율 */
-static const float kBaselineFollowUp = 0.20f;    /* 더 펴졌을 때 */
-static const float kBaselineFollowDown = 0.03f;  /* 살짝 굽었을 때 */
+/* 뿌리 폭이 평소보다 이 비율 넘게 바뀐 프레임은 인식 오류로 보고 건너뛴다 */
+static const float kScaleGlitch = 0.40f;
+
+/* 카메라 화면 가로/세로 비율 (640x480). x, y를 같은 단위로 맞출 때 쓴다 */
+static const float kAspect = 640.0f / 480.0f;
+
+/* 인식이 잠깐 끊겨도 이 시간 안에 다시 잡히면 같은 손으로 이어서 본다 */
+static const long long kLostGraceNs = 600000000LL;   /* 0.6초 */
+/* 손이 이 시간 넘게 안 보이면 누르고 있던 소리를 끈다 */
+static const long long kLostReleaseNs = 150000000LL; /* 0.15초 */
+/* 손이 새로 들어온 직후 이 시간 동안은 기준만 맞춘다 */
+static const long long kSettleNs = 300000000LL;      /* 0.3초 */
 
 /* 모델이 이 시간 넘게 새 프레임을 안 쓰면 손이 없는 것으로 본다 */
 static const long long kHandStaleNs = 1000000000LL;
@@ -101,14 +110,16 @@ typedef struct {
 } Point;
 
 typedef struct {
-  int present;                         /* 지금 화면에 있는지 */
+  int present;                         /* 이번 프레임에 화면에 있는지 */
+  int tracking;                        /* 잠깐 끊겨도 이어서 보는 중인지 */
   Point pt[POINTS];
-  float ext[FINGERS];                  /* 손가락이 펴진 정도 (손 크기 대비) */
-  float baseline[FINGERS];             /* 평소 펴진 정도 */
-  int pressed[FINGERS];
-  int candidate[FINGERS];              /* 눌림 조건이 연속으로 맞은 프레임 수 */
-  unsigned long press_order[FINGERS];  /* 나중에 누른 손가락일수록 큼 */
-  long long appeared_at;               /* 손이 화면에 들어온 시각 */
+  float scale;                         /* 손가락 뿌리 폭 (부드럽게 따라감) */
+  float score[FINGERS];                /* 눌림 점수 */
+  float baseline[FINGERS];             /* 평소 상대 높이 */
+  int pressed[FINGERS];                /* 한 손에 최대 하나만 1 */
+  unsigned long press_order[FINGERS];
+  long long appeared_at;               /* 손이 새로 들어온 시각 */
+  long long last_seen;                 /* 마지막으로 보인 시각 */
 } Hand;
 
 typedef struct {
@@ -283,25 +294,10 @@ static int read_hand_file(long* seq, HandSample out[SIDES]) {
 
 /* ===================== 손가락 눌림 판별 ===================== */
 
-/* 손가락마다 "손끝이 뿌리 관절보다 손가락 방향으로 얼마나 나가 있는지"를
- * 손 크기로 나눈 값. 손가락을 내리면(굽히면) 이 값이 줄어든다.
- * 손 방향(손목 -> 중지 뿌리) 기준이라 손이 기울어도, 손 크기로 나눴으니
- * 카메라에서 멀어져도 같은 기준으로 비교된다. */
-static void finger_extension(const Point* pt, float ext[FINGERS]) {
-  float ax = pt[9].x - pt[0].x;
-  float ay = pt[9].y - pt[0].y;
-  float len = sqrtf(ax * ax + ay * ay);
-  if (len < 1e-4f) {
-    for (int f = 0; f < FINGERS; ++f) ext[f] = 0.0f;
-    return;
-  }
-  ax /= len;
-  ay /= len;
-  for (int f = 0; f < FINGERS; ++f) {
-    float dx = pt[kTip[f]].x - pt[kBase[f]].x;
-    float dy = pt[kTip[f]].y - pt[kBase[f]].y;
-    ext[f] = (dx * ax + dy * ay) / len;
-  }
+static float point_dist(const Point* a, const Point* b) {
+  float dx = (a->x - b->x) * kAspect;
+  float dy = a->y - b->y;
+  return sqrtf(dx * dx + dy * dy);
 }
 
 /* f번을 뺀 나머지 네 값의 중간값 */
@@ -322,72 +318,96 @@ static float median_of_others(const float v[FINGERS], int skip) {
 static const char* const kFingerName[FINGERS] = {"엄지", "검지", "중지", "약지",
                                                  "소지"};
 
+static int pressed_finger(const Hand* h) {
+  for (int f = 0; f < FINGERS; ++f)
+    if (h->pressed[f]) return f;
+  return -1;
+}
+
+static void release_finger(int side, Hand* h, const char* why) {
+  int f = pressed_finger(h);
+  if (f < 0) return;
+  h->pressed[f] = 0;
+  printf("[%s] %s 뗌%s\n", kSideName[side], kFingerName[f], why);
+}
+
 /* 새 프레임 하나로 손 상태를 갱신한다. 눌림/뗌이 바뀌면 로그를 남긴다. */
 static void update_hand(int side, const HandSample* s, unsigned long* order,
                         long long now) {
   Hand* h = &g_data.hand[side];
+
   if (!s->found) {
-    if (h->present) printf("[%s] 손 사라짐\n", kSideName[side]);
-    memset(h, 0, sizeof(*h));
+    h->present = 0;
+    if (now - h->last_seen > kLostReleaseNs) release_finger(side, h, " (손 놓침)");
+    if (h->tracking && now - h->last_seen > kLostGraceNs) {
+      printf("[%s] 손 사라짐\n", kSideName[side]);
+      memset(h, 0, sizeof(*h));
+    }
     return;
   }
 
-  float ext[FINGERS];
-  finger_extension(s->pt, ext);
-
-  if (!h->present) {
+  /* 새로 들어온 손이면 처음부터, 잠깐 끊겼던 손이면 이어서 본다 */
+  if (!h->tracking) {
     printf("[%s] 손 감지\n", kSideName[side]);
     memset(h, 0, sizeof(*h));
-    for (int f = 0; f < FINGERS; ++f) h->baseline[f] = ext[f];
-    h->present = 1;
+    h->tracking = 1;
     h->appeared_at = now;
+    h->scale = point_dist(&s->pt[5], &s->pt[17]);
   }
+  h->present = 1;
+  h->last_seen = now;
   memcpy(h->pt, s->pt, sizeof(h->pt));
+
+  /* 뿌리 폭이 갑자기 크게 바뀐 프레임은 인식 오류로 보고 건너뛴다 */
+  float width = point_dist(&s->pt[5], &s->pt[17]);
+  int glitch = fabsf(width - h->scale) > kScaleGlitch * h->scale;
+  h->scale += (width - h->scale) * 0.2f;
+  if (glitch || h->scale < 1e-3f) return;
+
+  float height[FINGERS], rel[FINGERS];
+  for (int f = 0; f < FINGERS; ++f)
+    height[f] = (s->pt[kTip[f]].y - s->pt[kBase[f]].y) / h->scale;
+  for (int f = 0; f < FINGERS; ++f)
+    rel[f] = height[f] - median_of_others(height, f);
 
   /* 들어온 직후에는 기준을 지금 자세에 그대로 맞추기만 한다 */
   if (now - h->appeared_at < kSettleNs) {
     for (int f = 0; f < FINGERS; ++f) {
-      h->baseline[f] = ext[f];
-      h->ext[f] = ext[f];
+      h->baseline[f] = rel[f];
+      h->score[f] = 0;
     }
     return;
   }
 
-  float drop[FINGERS], rel[FINGERS];
-  for (int f = 0; f < FINGERS; ++f) drop[f] = h->baseline[f] - ext[f];
-  for (int f = 0; f < FINGERS; ++f) rel[f] = drop[f] - median_of_others(drop, f);
-
-  /* 새로 눌릴 후보: 조건을 넘은 손가락 중 상대값이 가장 큰 하나 */
-  int best = -1;
+  int best = 0;
   for (int f = 0; f < FINGERS; ++f) {
-    if (h->pressed[f] || drop[f] < kPressDrop[f] || rel[f] < kPressRelative)
-      continue;
-    if (best < 0 || rel[f] > rel[best]) best = f;
+    h->score[f] = rel[f] - h->baseline[f];
+    if (h->score[f] > h->score[best]) best = f;
   }
 
-  for (int f = 0; f < FINGERS; ++f) {
-    if (h->pressed[f]) {
-      if (drop[f] < kReleaseDrop[f] || rel[f] < kReleaseRelative) {
-        h->pressed[f] = 0;
-        printf("[%s] %s 뗌\n", kSideName[side], kFingerName[f]);
-      }
-    } else if (f == best) {
-      /* 후보인 동안은 기준을 움직이지 않는다 */
-      if (++h->candidate[f] >= kPressFrames) {
-        h->pressed[f] = 1;
-        h->candidate[f] = 0;
-        h->press_order[f] = ++*order;
-        printf("[%s] %s 눌림 (내려감 %.2f, 상대 %.2f)\n", kSideName[side],
-               kFingerName[f], drop[f], rel[f]);
-      }
-    } else {
-      h->candidate[f] = 0;
-      float k = ext[f] > h->baseline[f] ? kBaselineFollowUp
-                                        : kBaselineFollowDown;
-      h->baseline[f] += (ext[f] - h->baseline[f]) * k;
-    }
-    h->ext[f] = ext[f];
+  int cur = pressed_finger(h);
+  if (cur >= 0 && h->score[cur] < kReleaseScore) {
+    release_finger(side, h, "");
+    cur = -1;
   }
+  int take = 0;
+  if (cur < 0)
+    take = h->score[best] > kPressScore;
+  else if (best != cur)
+    take = h->score[best] > kPressScore &&
+           h->score[best] > h->score[cur] + kSwitchMargin;
+  if (take) {
+    if (cur >= 0) release_finger(side, h, " (다른 손가락으로 바뀜)");
+    h->pressed[best] = 1;
+    h->press_order[best] = ++*order;
+    printf("[%s] %s 눌림 (점수 %.2f)\n", kSideName[side], kFingerName[best],
+           h->score[best]);
+  }
+
+  /* 안 눌린 손가락만 기준을 천천히 현재 자세로 따라가게 한다 */
+  for (int f = 0; f < FINGERS; ++f)
+    if (!h->pressed[f])
+      h->baseline[f] += (rel[f] - h->baseline[f]) * kBaselineFollow;
 }
 
 /* ===================== 소리 ===================== */
@@ -397,8 +417,7 @@ static int note_freq(int octave, int key) {
   return (int)lroundf(440.0f * powf(2.0f, (midi - 69) / 12.0f));
 }
 
-/* 한 손에서 여러 손가락이 눌려 있으면 가장 나중에 누른 손가락의 건반.
- * 부저 하나는 한 번에 한 음만 낼 수 있다. */
+/* 지금 눌린 손가락의 건반. 한 손에 한 손가락만 눌리므로 하나뿐이다. */
 static int sounding_key(int side) {
   const Hand* h = &g_data.hand[side];
   int best = -1;
@@ -658,8 +677,11 @@ static size_t state_json(char* buf, size_t cap) {
   for (int side = 0; side < SIDES; ++side) {
     const Hand* h = &d.hand[side];
     int down[FINGERS] = {0, 0, 0, 0, 0};
-    for (int f = 0; f < FINGERS; ++f)
+    float score[FINGERS] = {0, 0, 0, 0, 0};
+    for (int f = 0; f < FINGERS; ++f) {
       if (h->pressed[f]) down[kFingerKey[side][f]] = 1;
+      if (h->present) score[kFingerKey[side][f]] = h->score[f];
+    }
 
     json_append(buf, cap, &len,
                 "%s{\"name\":\"%s\",\"present\":%d,\"dist\":%.1f,"
@@ -675,7 +697,10 @@ static size_t state_json(char* buf, size_t cap) {
     json_append(buf, cap, &len, "],\"down\":[");
     for (int k = 0; k < FINGERS; ++k)
       json_append(buf, cap, &len, "%s%d", k ? "," : "", down[k]);
-    json_append(buf, cap, &len, "],\"pressed\":[");
+    json_append(buf, cap, &len, "],\"score\":[");
+    for (int k = 0; k < FINGERS; ++k)
+      json_append(buf, cap, &len, "%s%.2f", k ? "," : "", score[k]);
+    json_append(buf, cap, &len, "],\"press\":%.2f,\"pressed\":[", kPressScore);
     for (int f = 0; f < FINGERS; ++f)
       json_append(buf, cap, &len, "%s%d", f ? "," : "", h->pressed[f]);
     json_append(buf, cap, &len, "],\"pts\":[");
