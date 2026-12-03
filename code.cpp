@@ -13,6 +13,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,9 +21,12 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "web_server.hpp"
+
 /* ===================== 설정 ===================== */
 
 #define HAND_PATH "/home/ubuntu/model/run/hand.txt"
+#define WEB_PORT 8080
 #define GPIO_CHIP "/dev/gpiochip0"
 
 enum { LEFT = 0, RIGHT = 1, SIDES = 2 };
@@ -565,6 +569,63 @@ static int button_pressed(void) {
   return 0;
 }
 
+/* ===================== 웹에 보낼 상태 ===================== */
+
+static void json_append(char* buf, size_t cap, size_t* len, const char* fmt,
+                        ...) {
+  if (*len >= cap) return;
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf + *len, cap - *len, fmt, ap);
+  va_end(ap);
+  if (n > 0) *len += (size_t)n;
+  if (*len >= cap) *len = cap - 1;
+}
+
+/* 웹 스레드가 /state 요청마다 부른다. 상태를 복사해 두고 잠금을 바로 푼다.
+ *   sides[i].pressed: 손가락 순서(엄지~소지), 화면 손끝 표시용
+ *   sides[i].down:    건반 순서(도~솔), 건반 표시용 */
+static size_t state_json(char* buf, size_t cap) {
+  pthread_mutex_lock(&g_lock);
+  PianoData d = g_data;
+  pthread_mutex_unlock(&g_lock);
+
+  size_t len = 0;
+  json_append(buf, cap, &len, "{\"power\":%d,\"seq\":%ld,\"sides\":[",
+              d.power, d.seq);
+  for (int side = 0; side < SIDES; ++side) {
+    const Hand* h = &d.hand[side];
+    int down[FINGERS] = {0, 0, 0, 0, 0};
+    for (int f = 0; f < FINGERS; ++f)
+      if (h->pressed[f]) down[kFingerKey[side][f]] = 1;
+
+    json_append(buf, cap, &len,
+                "%s{\"name\":\"%s\",\"present\":%d,\"dist\":%.1f,"
+                "\"level\":%d,\"octave\":%d,\"led\":%d,\"key\":%d,\"freq\":%d,",
+                side ? "," : "", kSideName[side], h->present,
+                d.distance[side], d.level[side], d.octave[side], d.led[side],
+                d.key[side], d.freq[side]);
+
+    json_append(buf, cap, &len, "\"keys\":[");
+    for (int k = 0; k < FINGERS; ++k)
+      json_append(buf, cap, &len, "%s\"%s%d\"", k ? "," : "", kKeyName[k],
+                  d.octave[side]);
+    json_append(buf, cap, &len, "],\"down\":[");
+    for (int k = 0; k < FINGERS; ++k)
+      json_append(buf, cap, &len, "%s%d", k ? "," : "", down[k]);
+    json_append(buf, cap, &len, "],\"pressed\":[");
+    for (int f = 0; f < FINGERS; ++f)
+      json_append(buf, cap, &len, "%s%d", f ? "," : "", h->pressed[f]);
+    json_append(buf, cap, &len, "],\"pts\":[");
+    for (int i = 0; h->present && i < POINTS; ++i)
+      json_append(buf, cap, &len, "%s[%.4f,%.4f]", i ? "," : "", h->pt[i].x,
+                  h->pt[i].y);
+    json_append(buf, cap, &len, "]}");
+  }
+  json_append(buf, cap, &len, "]}");
+  return len;
+}
+
 /* ===================== 메인 ===================== */
 
 static void handle_stop(int sig) {
@@ -576,6 +637,7 @@ int main(void) {
   signal(SIGINT, handle_stop);
   signal(SIGTERM, handle_stop);
   signal(SIGHUP, handle_stop);
+  signal(SIGPIPE, SIG_IGN);  /* 브라우저가 먼저 끊어도 죽지 않게 */
   setvbuf(stdout, NULL, _IOLBF, 0);  /* log.txt에 줄 단위로 바로 남게 */
 
   /* GPIO를 못 열어도 웹 화면은 볼 수 있게 계속 실행한다 */
@@ -593,6 +655,9 @@ int main(void) {
   g_button = pin_open(kButtonPin, PIN_INPUT_PULL_UP);
   g_data.power = kStartPower;
   printf("손가락 피아노 시작 (전원 %s)\n", g_data.power ? "켜짐" : "꺼짐");
+
+  if (!web_start(WEB_PORT, state_json))
+    fprintf(stderr, "웹 서버 시작 실패 (포트 %d)\n", WEB_PORT);
 
   pthread_t sonar, led, buzzer[SIDES];
   pthread_create(&sonar, NULL, sonar_thread, NULL);
